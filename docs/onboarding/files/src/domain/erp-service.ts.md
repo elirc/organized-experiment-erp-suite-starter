@@ -64,8 +64,8 @@ The file begins with `zod` schemas. That is important because runtime validation
 
 Then the `ERPService` class uses a consistent pattern:
 
-1. Validate input.
-2. Check roles.
+1. Check roles (`requireRoles` is the first statement in nearly every public method; `approvePurchaseOrder` at `:647-654` is the exception and loads data first).
+2. Validate input (`schema.parse(input)`).
 3. Load related records.
 4. Create or mutate domain records.
 5. Apply cross-module side effects.
@@ -129,9 +129,9 @@ This is one of the strongest architectural ideas in the repo.
 Some of the most important behavior is in helper methods:
 
 - `postStock`
-  - avoids duplicate stock postings for identical voucher lines
+  - avoids duplicate stock postings for identical voucher lines. Because "identical" means value-equal (`:1552-1561`), two real lines with the same item, warehouse and quantity in one invoice are also collapsed (finding F5).
 - `postGL`
-  - avoids duplicate GL postings for identical voucher lines
+  - avoids duplicate GL postings for identical voucher lines (`:1593-1603`). It has the same over-broad equality, so a balanced journal with two identical lines posts unbalanced (finding F4).
 - `buildDocumentLines`
   - ensures item lookups, warehouse checks, default pricing, and amount calculation happen consistently
 - `requireRoles`
@@ -279,6 +279,44 @@ Before editing:
 - Identify one invariant protected by `postStock` and one protected by `findRecord`.
 - Propose a safer replacement for `accountCategory` that does not depend on name matching.
 - Write a test case idea for an edge case not currently covered, such as overpayment or cross-company entity reference.
+
+## Feature trace: quote to cash with line numbers
+
+This is the path exercised by `tests/erp.test.ts:43-89`. Line numbers refer to `src/domain/erp-service.ts`; route lines refer to `src/app.ts`.
+
+1. `POST /sales/quotations` (app `:68`) calls `createQuotation` (`:375-396`). It runs roles, then `quotationSchema.parse`, then `buildDocumentLines(..., "sales")` (`:1485-1507`). There the rate defaults to `item.salesPrice` (75 for the seeded item) and `amount` is rounded with `toFixed(2)`. Next come `nextNumber(company, "quotation")` and `status: "draft"`.
+2. `POST /sales/quotations/:id/submit` (app `:69-71`) calls `submitQuotation` (`:398-406`): `ensureDraftLike` and then `"submitted"`. There are no ledger effects.
+3. `POST /sales/quotations/:id/convert` (app `:72-74`) calls `convertQuotationToSalesOrder` (`:408-436`). It requires `customerId`, auto-submits a draft quotation, reuses `createSalesOrder` (`:443-465`), and marks the quotation `"completed"`. It has no guard against converting twice (finding F9).
+4. `POST /sales/orders/:id/submit` (app `:78-80`) calls `submitSalesOrder` (`:467-490`). It sets `reservedQuantities`, keyed by `itemId` only. `stockBalance` ignores that field and recomputes reservations per item and warehouse from submitted orders (`:1249`, `:1690-1699`).
+5. `POST /sales/invoices` (app `:83`) calls `createSalesInvoice` (`:497-521`), which sets `outstandingAmount: total` while the invoice is still a draft (`:514`).
+6. `POST /sales/invoices/:id/submit` (app `:84-86`) calls `submitSalesInvoice` (`:523-590`). It posts AR Dr / Sales Cr (`:535-548`), then COGS Dr / Inventory Cr at `standardCost` (`:550-566`), then stock `-qty` per line that has a warehouse (`:568-579`). It then marks the linked sales order `"completed"` (`:582-586`), whatever that order's status was.
+7. `POST /accounting/payments` then `/submit` (app `:114-117`) calls `submitPayment` (`:838-854`). It runs `paymentGL` (`:1451-1483`) for Bank Dr / AR Cr, then `applyPaymentToReference` (`:1430-1449`) for `paidAmount`, `outstandingAmount` and `"paid"`/`"partially_paid"`.
+
+The real code at the heart of step 7, quoted exactly:
+
+```ts
+      invoice.paidAmount += payment.amount;
+      invoice.outstandingAmount = Math.max(0, invoice.total - invoice.paidAmount);
+      invoice.updatedAt = this.store.now();
+      invoice.status = invoice.outstandingAmount === 0 ? "paid" : "partially_paid";
+```
+
+Notice what is *not* there: no check of `invoice.status`, `invoice.customerId === payment.partyId`, or overpayment. See finding F7 in `docs/onboarding/00-codebase-map.md` for the reproduced draft-invoice case.
+
+## Concepts explained from this code
+
+- **Submit-eligible states.** `ensureDraftLike` (`:1649-1653`) admits `draft`, `approved` and `pending_approval`. No code ever sets a document's `status` to `"approved"`: the only `"approved"` assignment is to `approvalState` at `:660`. So that branch is dead today.
+- **Ledger as source of truth.** `stockBalance` (`:1229-1251`) folds `stockLedgerEntries` into a `Map` keyed `` `${entry.itemId}:${entry.warehouseId}` ``. No quantity field is stored anywhere else.
+- **Heuristic chart of accounts.** `accountCategory` (`:1701-1716`) checks substrings in order: receivable/bank/inventory, then payable/not billed, then retained, then sales/revenue, and falls back to `expense`. Reproduced: `"Cash"` comes out as `expense` and `"Bank Charges"` as `asset` (F12).
+
+## Additional exercises with Checks
+
+- **Goal:** Make `submitStockEntry` atomic.
+  - **Check:** after your change, a transfer missing `toWarehouseId` must throw *and* leave `status === "draft"`. Today it leaves `"submitted"` (reproduced as F2 in the scratch harness).
+- **Goal:** Make CSV export safe for spreadsheets.
+  - **Check:** `csvCell('=HYPERLINK("x")')` should not start with `"=` after your change. Today it returns `"=HYPERLINK(""x"")"` (F13, run).
+- **Goal:** Stop dashboard receivables from counting drafts.
+  - **Check:** with one draft invoice, `dashboard(admin).receivablesOutstanding` should be 0. Today it is 75 (F8, run).
 
 ## Observed Facts vs Inference
 

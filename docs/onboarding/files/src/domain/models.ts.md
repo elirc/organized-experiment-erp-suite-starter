@@ -126,6 +126,12 @@ Tradeoffs:
 - Some document types have fields that hint at future growth, like `approvalState` and `reservedQuantities`.
 - Several interfaces embed arrays directly, like `items` on invoices and orders. In a database-backed design, these would likely become separate tables.
 - The types express intent, but they do not enforce runtime validation by themselves. That happens in `erp-service.ts`.
+- Several union members are declared but never used at runtime. Each was checked with `grep` over `src/`:
+  - Roles `manufacturing_user`, `portal_customer` and `portal_supplier` (`src/domain/models.ts:9-12`) appear in no `requireRoles` list and no seeded user.
+  - `DocumentStatus` values `"approved"` and `"cancelled"` (`:17`, `:22`) are never assigned to a document's `status`. The only `"approved"` assignment is `approvalState` at `src/domain/erp-service.ts:660`.
+  - `defaultAccounts.retainedEarnings` (`:68`) is seeded but never posted to by any submit method. It shows up in reports only if a manual journal entry uses that account name.
+- `AuditLog` (`:310-319`) does **not** extend `AuditFields`. It has `actorUserId` instead of `createdBy` and no `updatedAt`, which suits an append-only record.
+- `ERPState` (`:321-348`) has 26 collections.
 
 ## Code Review Lens
 
@@ -189,6 +195,7 @@ Before editing:
 - Identify three places where adding a new `DocumentType` would require follow-up code changes outside this file.
 - Propose one stronger type that could replace a plain string and reduce bugs.
 - Write a test idea for a bug caused by a mismatch between a TypeScript interface and runtime validation.
+  - **Check (one real mismatch):** `Timesheet.userId` is typed as a plain `string` (`:284`), and `timesheetSchema` only requires `z.string().min(1)` (`erp-service.ts:169`). Neither the type nor the schema ties it to a user in the active company, so the test should post a timesheet for a random `userId` and expect rejection. Today the request would succeed: `createTimesheet` at `erp-service.ts:1051-1062` never looks the user up. This was confirmed by reading the code, not run.
 
 ## Observed Facts vs Inference
 

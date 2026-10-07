@@ -216,3 +216,60 @@ Once you finish the stages above, do one of these:
 - Refactor one repeated pattern only after you can describe the invariant it protects.
 
 That last point matters. In this codebase, a “cleanup” can easily break a business rule if you do not first understand why the current duplication exists.
+
+## Exercise ladder (junior to senior)
+
+Each rung has a **Goal** and a **Check**. A Check is something you can confirm by reading the cited lines or by running code, not just by agreeing with it.
+
+**How to run Checks without installing anything.** `node --experimental-strip-types` cannot load `erp-service.ts`, because the parameter property at `src/domain/erp-service.ts:177` is unsupported in strip-only mode. `node --experimental-transform-types` (Node 22.7+) can load it. Set up a scratch harness:
+
+1. Copy `src/domain/*.ts` into a scratch folder.
+2. Rewrite `from "./models.js"` and `from "./store.js"` to `.ts`.
+3. Add a stub `node_modules/uuid` exporting `v4 = () => crypto.randomUUID()`.
+4. Add a stub `node_modules/zod` whose builders are chainable no-ops and whose `.parse` returns its input.
+
+The stub turns off validation and defaults, so pass every field yourself (including `currency`). Anything that needs `src/app.ts` (Fastify) or the real Vitest suite needs `npm install` first.
+
+### Rung 1: arithmetic of the existing tests (junior)
+
+- **Goal:** Explain why `tests/erp.test.ts:136-137` expects a trial-balance debit and credit total of 310.
+- **Check:** Sum the postings by hand.
+  - The receipt of 3 units at 30 posts Inventory Dr 90 / GRNI Cr 90 (`erp-service.ts:721-734`).
+  - The invoice of 2 units at 75 posts AR Dr 150 / Sales Cr 150 (`:535-548`).
+  - COGS is 2 × `standardCost` 35 = 70, posted as COGS Dr 70 / Inventory Cr 70 (`:550-566`).
+  - 90 + 150 + 70 = 310 on each side. Then derive `assets: 170`: Inventory 90 − 70 = 20, plus AR 150. Derive `equity: 80` from `balanceSheet` adding `netProfit` (`:1320-1325`).
+
+### Rung 2: document numbering (junior)
+
+- **Goal:** Predict the first two sales-invoice numbers of a fresh store.
+- **Check:** `nextNumber` increments the counter and then pads to 5 digits (`store.ts:83-88`), so the numbers are `SINV-00001` and `SINV-00002`. This was run in the harness and passed.
+
+### Rung 3: auth without login (junior to mid)
+
+- **Goal:** Show that `POST /auth/login` is not required to call the API.
+- **Check:** Read `store.ts:201-204`, then call `service.authenticate("admin@acme.local-token")`. It returns the admin context (finding F1, run and passed). Write down which line you would change to issue random tokens per login.
+
+### Rung 4: which submits are idempotent (mid)
+
+- **Goal:** List every `submit*` method and say whether a retry returns early.
+- **Check:** `grep -n "ensureDraftLike" src/domain/erp-service.ts` finds 9 call sites plus the definition at `:1649`. Of the nine methods, eight have an early-return guard just above the call (`:470`, `:526`, `:625`, `:697`, `:774`, `:841`, `:888`, `:941`). `submitQuotation` (`:398-406`) does not, so a second submit throws `Document cannot be submitted from status submitted`, which maps to 400.
+
+### Rung 5: status-before-validation (mid)
+
+- **Goal:** Find every submit that assigns `status = "submitted"` before a check that can throw.
+- **Check:** There are two: `submitStockEntry` (assigns at `:947`, throws at `:952/969/980/991`) and `submitPurchaseReceipt` (assigns at `:702`, throws at `:708`). Reproduce both in the harness (findings F2 and F3; run and passed). Then propose the fix of validating all lines first and mutating status last. Check the fix by re-running the same two cases and expecting status `draft` after the throw.
+
+### Rung 6: dedupe that is too broad (mid to senior)
+
+- **Goal:** Explain why value-equality dedupe in `postGL`/`postStock` is wrong for a journal with repeated lines.
+- **Check:** In the harness, submit a journal `Bank 50 Dr`, `Bank 50 Dr`, `Retained Earnings 100 Cr`. The trial balance comes out debit 50 / credit 100 (F4, run and passed). Design the replacement: key postings by `(voucherId, lineIndex)`, or rely only on the document-status guard. Name which existing test would still pass under each design (`tests/erp.test.ts:172-198` passes under both, because the second submit already exits at `:526-528`).
+
+### Rung 7: payment integrity (senior)
+
+- **Goal:** List the checks `submitPayment` should make on its reference, and prove one is missing.
+- **Check:** Read `applyPaymentToReference` (`:1430-1449`). Nothing checks that the invoice is submitted, that `partyId` matches the invoice's customer or supplier, or that `direction` matches `referenceType`. Overpayment is also unchecked: `Math.max(0, …)` clamps the outstanding amount, but the GL still posts the full amount (`:850`, `:1438`). Reproduce the draft-invoice case (F7, run and passed: AR balance −75).
+
+### Rung 8: approval bypass (senior)
+
+- **Goal:** Decide whether the PO approval workflow (`:604`, `:630-637`, `:647-664`) actually gates anything downstream.
+- **Check:** `createPurchaseReceipt` and `createPurchaseInvoice` accept any `purchaseOrderId` string without a lookup (`:683`, `:758`). Receiving goods against a `pending_approval` PO, or a nonexistent one, therefore succeeds (F11, run and passed with `"no-such-po"`). Write the guard, then write the Vitest case you would add to `tests/erp.test.ts`. That case cannot be run here because it needs dependencies.

@@ -78,11 +78,12 @@ That is a small but good design choice because it reduces copy-paste mistakes.
 
 Then it checks that the user actually belongs to that company.
 
-`bootstrap` seeds:
+`bootstrap` (`src/domain/store.ts:143-258`) seeds:
 
-- one company
-- a system admin
-- role-specific demo users
+- one company (`Acme Manufacturing`)
+- a system admin (`system@erp.local`, `:184-191`)
+- seven role-specific demo users (`:192-198`), so eight users in total, all with password `"password"` stored in plain text
+- one session per user whose token is exactly `` `${user.email}-token` `` (`:201-204`). These tokens never change and do not depend on login. That is finding F1 in `docs/onboarding/00-codebase-map.md`, reproduced by calling `authenticate("admin@acme.local-token")` directly.
 - one customer
 - one supplier
 - one item
@@ -191,6 +192,11 @@ Before editing:
 ## Suggested Exercises
 
 - Trace how a fresh `ERPStore` becomes a usable app state without any HTTP requests.
+  - **Check:** `new ERPStore().state` has 1 company, 8 users, 8 sessions, 1 customer, 1 supplier, 1 item, 1 warehouse and 1 approval workflow (`minAmount: 1000`, approvers `company_admin`/`accounting_user`, `:243-248`). The other 18 collections are empty.
+- Notice the duplication between `createCompanyRecord` (`:108-141`) and `bootstrap` (`:148-181`). Both spell out the same counters and default accounts.
+  - **Check:** refactor `bootstrap` to call `createCompanyRecord`, then confirm that `nextNumber(company, "sales_invoice")` still returns `SINV-00001` on a fresh store. The current code returns that value; it was run in the scratch harness and passed.
+- Find the subtle line in `createCompanyRecord`.
+  - **Check:** `...overrides` is spread *before* `id: companyId, companyId` (`:137-139`). An override therefore cannot change the ID. Look at `createCompany` (`erp-service.ts:242-247`): `address`/`taxId` overrides are passed as possibly `undefined`, and those explicit `undefined`s do overwrite the defaults. That is harmless here, because the defaults object has no `address` or `taxId`.
 - Identify all the places where adding a new `DocumentType` would require store changes.
 - Propose a safe first step toward hiding `state` behind narrower methods.
 - Identify one place where moving to a real database would require transaction handling.

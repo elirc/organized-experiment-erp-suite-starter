@@ -87,15 +87,48 @@ This is a good pattern for business apps because:
 
 At the bottom, the error handler inspects the error message text and turns it into an HTTP status.
 
-Observed from code:
+Observed from code (`src/app.ts:183-200`):
 
-- `Forbidden` -> `403`
-- auth failures -> `401`
-- rate limiting -> `429`
-- `not found` -> `404`
+- message contains `Forbidden` -> `403`
+- message contains `Missing bearer token` or `Invalid session` -> `401`
+- message contains `Too many login attempts` -> `429`
+- message contains `not found` -> `404`
 - everything else -> `400`
 
-That is simple, but it also means error message text is part of behavior.
+That is simple, but it also means error message text is part of behavior. Not every auth failure is a 401:
+
+- `Invalid credentials` (`src/domain/erp-service.ts:186`) and `Unknown user` (`:212`) fall through to **400**.
+- `Session not found` (`:191`) becomes **404**.
+- Zod `ZodError`s also become 400, with the serialized issue list as the `error` string.
+
+The mapping was copied verbatim into a `node:test` file and asserted (see finding F14 in `docs/onboarding/00-codebase-map.md`). The live Fastify handler was not run, because `fastify` is not installed.
+
+### Line map
+
+| Lines | Unit |
+|---|---|
+| 5-11 | `buildApp`, Fastify instance, `ERPStore` + `ERPService` construction |
+| 12 | `authAttempts` map (never pruned) |
+| 14-20 | `getContext` |
+| 22-35 | `rateLimitLogin`: up to 10 attempts per IP in a 60 s window; the 11th throws |
+| 37-45 | `/health` and `/auth/login` (the only routes without `getContext`) |
+| 47-181 | the other 62 routes (64 in total: 32 `get` + 32 `post`, counted with `grep -c`) |
+| 183-200 | error handler |
+
+Quoted exactly, the rate limiter's core:
+
+```ts
+    if (!existing || existing.resetAt < now) {
+      authAttempts.set(ip, { count: 1, resetAt: now + 60_000 });
+      return;
+    }
+
+    if (existing.count >= 10) {
+      throw new Error("Too many login attempts, please retry in a minute");
+    }
+```
+
+It counts successful logins as well as failures. Because tokens are fixed strings (`src/domain/store.ts:201-204`), a client never needs to log in, so the limiter does not protect the API surface.
 
 ## How It Connects To Other Files
 
@@ -195,6 +228,9 @@ Before editing:
 - Trace `POST /buying/receipts/:id/submit` from route handler into the service and identify where stock and GL side effects happen.
 - Find three places where adding a route without `getContext` would create a bug.
 - Propose a typed error object design that could replace message-based HTTP status mapping.
+  - **Check:** your design must give 401 for `Invalid credentials` and must keep `Session not found` from returning 404. Today the copied mapping returns 400 and 404 for those two (F14).
+- Explain what `POST /documents/project/:id/comments` does when the JSON body is missing.
+  - **Check:** `src/app.ts:152-153` casts `request.body` and reads `body.body` without validation. A missing body makes `request.body` undefined and throws a `TypeError`. Its message contains none of the mapped substrings, so the handler returns 400 (inferred from the mapping, not run).
 - Identify one module whose routes are simple enough to extract into a separate registration helper.
 
 ## Observed Facts vs Inference

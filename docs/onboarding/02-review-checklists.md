@@ -154,6 +154,12 @@ Subtle bugs a junior dev might miss:
 
 - The document status stays correct, but a helper still posts a duplicate ledger line because the duplicate check is too narrow or too broad.
 
+What is true in this repo today:
+
+- `ERPService` and `ERPStore` contain no `await`, `async` or `Promise` (`grep` finds only the word "awaiting" at `src/domain/erp-service.ts:656`). Fastify route handlers are `async`, but each one calls a synchronous service method, so two requests cannot interleave inside one submit in a single process. Races become real once the store becomes an async database. At that point the check-then-act pattern (`if (status === "submitted") return` followed by later mutations) needs a transaction or a conditional update.
+- The dedupe in this repo is **too broad**, not too narrow: `postGL` and `postStock` treat value-identical lines in the same voucher as duplicates. See findings F4 and F5 in `00-codebase-map.md`.
+- `nextNumber` (`src/domain/store.ts:83-88`) is a read-increment-format on a shared object. It is safe while everything stays synchronous, but it would need a sequence or a row lock in a database.
+
 ## Auth, permissions, and security-sensitive paths
 
 What to look for:
@@ -276,3 +282,10 @@ Good review questions:
 Subtle bugs a junior dev might miss:
 
 - A test confirms invoice status changes, but never asserts the matching GL entries, so accounting regressions slip through.
+
+Coverage facts for `tests/erp.test.ts` (counted, not estimated):
+
+- 6 `it(...)` cases, all through `app.inject`. Only one asserts a non-200 status (the 403 at `:165`); every helper call asserts 200 (`:258`, `:281`, `:293`).
+- Not covered at all: journal entries, stock entries (`/inventory/stock-entries`), purchase invoices, outbound payments, leads, `/companies`, `/reports/aging`, `/audit-logs`, cross-company access, and every validation-failure path.
+- The sales-lifecycle test (`:43-89`) invoices 2 units without receiving any stock first, so it drives stock to −2 without asserting anything about it. That is the negative-stock gap (F6) hiding inside a passing test.
+- The suite was **not run** for this guide (no `node_modules`; installs were out of scope). The domain behaviour was instead checked with a 16-case `node:test` harness described in `00-codebase-map.md`.
